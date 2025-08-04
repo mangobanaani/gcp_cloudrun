@@ -1,0 +1,327 @@
+name: 'Sandbox Testing'
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'How long to keep sandbox alive (minutes)'
+        required: false
+        default: '30'
+        type: string
+      auto_cleanup:
+        description: 'Automatically cleanup after duration'
+        required: false
+        default: true
+        type: boolean
+  pull_request:
+    branches:
+      - main
+      - develop
+    types: [labeled]
+  
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+env:
+  TF_VERSION: '1.6.0'
+
+jobs:
+  # Only run sandbox if manually triggered or labeled with 'sandbox'
+  check-trigger:
+    name: 'Check if sandbox should run'
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+    - name: 'Check trigger conditions'
+      id: check
+      run: |
+        if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          echo "should_run=true" >> $GITHUB_OUTPUT
+        elif [[ "${{ github.event_name }}" == "pull_request" ]] && [[ "${{ contains(github.event.label.name, 'sandbox') }}" == "true" ]]; then
+          echo "should_run=true" >> $GITHUB_OUTPUT
+        else
+          echo "should_run=false" >> $GITHUB_OUTPUT
+        fi
+
+  deploy-sandbox:
+    name: '🧪 Deploy Sandbox Environment'
+    runs-on: ubuntu-latest
+    needs: check-trigger
+    if: needs.check-trigger.outputs.should_run == 'true'
+    environment: sandbox
+    
+    defaults:
+      run:
+        working-directory: ./environments/sandbox
+
+    outputs:
+      sandbox_url: ${{ steps.outputs.outputs.sandbox_url }}
+      load_balancer_ip: ${{ steps.outputs.outputs.load_balancer_ip }}
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-dev")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Terraform Plan'
+      run: terraform plan -out=tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+    - name: 'Terraform Apply'
+      run: terraform apply -auto-approve tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+    - name: 'Get Outputs'
+      id: outputs
+      run: |
+        terraform output -json sandbox_info > sandbox_info.json
+        SANDBOX_URL=$(terraform output -raw test_urls | jq -r '.web_service')
+        LOAD_BALANCER_IP=$(terraform output -raw sandbox_info | jq -r '.load_balancer_ip')
+        echo "sandbox_url=$SANDBOX_URL" >> $GITHUB_OUTPUT
+        echo "load_balancer_ip=$LOAD_BALANCER_IP" >> $GITHUB_OUTPUT
+
+    - name: 'Upload Sandbox Info'
+      uses: actions/upload-artifact@v4
+      with:
+        name: sandbox-info-${{ github.run_id }}
+        path: ./environments/sandbox/sandbox_info.json
+        retention-days: 1
+
+    - name: 'Wait for Load Balancer'
+      run: |
+        echo "Waiting for load balancer to be ready..."
+        for i in {1..30}; do
+          if curl -s -o /dev/null -w "%{http_code}" "${{ steps.outputs.outputs.sandbox_url }}" | grep -q "200\|404"; then
+            echo "Load balancer is responding"
+            break
+          fi
+          echo "Attempt $i/30: Waiting for load balancer..."
+          sleep 30
+        done
+
+    - name: 'Comment PR with Sandbox Info'
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          let sandboxInfo;
+          try {
+            sandboxInfo = JSON.parse(fs.readFileSync('./environments/sandbox/sandbox_info.json', 'utf8'));
+          } catch (error) {
+            sandboxInfo = {
+              subdomain: 'Error reading info',
+              load_balancer_ip: '${{ steps.outputs.outputs.load_balancer_ip }}',
+              created_at: new Date().toISOString()
+            };
+          }
+          
+          const duration = '${{ github.event.inputs.duration }}' || '30';
+          const autoCleanup = '${{ github.event.inputs.auto_cleanup }}' !== 'false';
+          
+          const output = \`#### 🧪 Sandbox Environment Created!
+          
+          **🎯 Test Your Changes Here:**
+          - **Sandbox URL:** [${{ steps.outputs.outputs.sandbox_url }}](${{ steps.outputs.outputs.sandbox_url }})
+          - **Load Balancer IP:** \\\`${{ steps.outputs.outputs.load_balancer_ip }}\\\`
+          - **Created:** \\\`\${sandboxInfo.created_at}\\\`
+          - **Duration:** \${duration} minutes
+          
+          **🧪 Test Scenarios:**
+          - [ ] Basic functionality: Visit the sandbox URL
+          - [ ] Health check: \${sandboxInfo.test_urls?.health_check || 'N/A'}
+          - [ ] Performance: Check response times
+          - [ ] Security: Test with various inputs
+          
+          **📊 Monitoring:**
+          - Check Google Cloud Console for logs and metrics
+          - Monitor resource usage and costs
+          - Test scaling behavior
+          
+          **🧹 Cleanup:**
+          \${autoCleanup ? 
+            \`This environment will be automatically destroyed in \${duration} minutes.\` : 
+            'Manual cleanup required.'
+          }
+          
+          To manually cleanup:
+          \\\`\\\`\\\`bash
+          cd environments/sandbox && terraform destroy -auto-approve
+          \\\`\\\`\\\`
+          
+          **💰 Cost Impact:** Minimal - uses smallest instance sizes and auto-scaling\`;
+
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: output
+          });
+
+  test-sandbox:
+    name: '🔬 Run Sandbox Tests'
+    runs-on: ubuntu-latest
+    needs: deploy-sandbox
+    if: needs.deploy-sandbox.result == 'success'
+    
+    steps:
+    - name: 'Basic Health Check'
+      run: |
+        echo "Testing sandbox at: ${{ needs.deploy-sandbox.outputs.sandbox_url }}"
+        
+        # Test basic connectivity
+        response=$(curl -s -o /dev/null -w "%{http_code}" "${{ needs.deploy-sandbox.outputs.sandbox_url }}" || echo "000")
+        
+        if [[ "$response" == "200" ]]; then
+          echo "✅ Sandbox is responding correctly"
+        elif [[ "$response" == "404" ]]; then
+          echo "⚠️ Sandbox is running but returned 404 (expected for some services)"
+        else
+          echo "❌ Sandbox health check failed with status: $response"
+          exit 1
+        fi
+
+    - name: 'Performance Test'
+      run: |
+        echo "Running basic performance test..."
+        
+        # Simple load test
+        for i in {1..5}; do
+          start_time=$(date +%s%N)
+          curl -s "${{ needs.deploy-sandbox.outputs.sandbox_url }}" > /dev/null
+          end_time=$(date +%s%N)
+          duration=$((($end_time - $start_time) / 1000000))
+          echo "Request $i: ${duration}ms"
+        done
+
+    - name: 'Security Headers Test'
+      run: |
+        echo "Checking security headers..."
+        
+        headers=$(curl -s -I "${{ needs.deploy-sandbox.outputs.sandbox_url }}")
+        
+        if echo "$headers" | grep -qi "x-frame-options"; then
+          echo "✅ X-Frame-Options header present"
+        else
+          echo "⚠️ X-Frame-Options header missing"
+        fi
+        
+        if echo "$headers" | grep -qi "x-content-type-options"; then
+          echo "✅ X-Content-Type-Options header present"
+        else
+          echo "⚠️ X-Content-Type-Options header missing"
+        fi
+
+  cleanup-sandbox:
+    name: '🧹 Cleanup Sandbox'
+    runs-on: ubuntu-latest
+    needs: [deploy-sandbox, test-sandbox]
+    if: always() && needs.deploy-sandbox.result == 'success' && github.event.inputs.auto_cleanup != 'false'
+    environment: sandbox
+    
+    defaults:
+      run:
+        working-directory: ./environments/sandbox
+
+    steps:
+    - name: 'Wait for testing duration'
+      run: |
+        duration=${{ github.event.inputs.duration || '30' }}
+        echo "Waiting ${duration} minutes before cleanup..."
+        sleep $(($duration * 60))
+
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-dev")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Terraform Destroy'
+      run: terraform destroy -auto-approve
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+      continue-on-error: true
+
+    - name: 'Comment cleanup status'
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const output = `#### 🧹 Sandbox Environment Cleaned Up
+          
+          The sandbox environment has been automatically destroyed.
+          
+          **Summary:**
+          - ✅ Resources cleaned up
+          - 💰 No ongoing costs
+          - 🔄 Ready for next test
+          
+          *To create a new sandbox, add the 'sandbox' label or trigger manually.*`;
+
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: output
+          });

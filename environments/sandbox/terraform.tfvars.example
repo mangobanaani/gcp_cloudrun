@@ -1,0 +1,7 @@
+# Sandbox Environment Configuration
+# This file contains minimal configuration for testing
+
+project_id         = "your-project-id"
+region            = "us-central1"
+domain_name       = "example.com"
+notification_email = "admin@example.com"

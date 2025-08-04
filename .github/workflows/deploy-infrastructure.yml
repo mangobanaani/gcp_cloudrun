@@ -1,0 +1,482 @@
+name: 'Deploy Infrastructure'
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'environments/**'
+      - 'modules/**'
+      - '.github/workflows/deploy-infrastructure.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'environments/**'
+      - 'modules/**'
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+env:
+  TF_VERSION: '1.6.0'
+
+jobs:
+  plan:
+    name: 'Terraform Plan'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: [sandbox, dev, stage, prod]
+        exclude:
+          # Only plan for prod on main branch
+          - environment: prod
+          # Only run sandbox on feature branches or manual trigger
+          - environment: sandbox
+    if: github.ref != 'refs/heads/main' || matrix.environment != 'prod'
+    
+    defaults:
+      run:
+        working-directory: ./environments/${{ matrix.environment }}
+
+    outputs:
+      plan-sandbox: ${{ steps.plan-sandbox.outputs.exitcode }}
+      plan-dev: ${{ steps.plan-dev.outputs.exitcode }}
+      plan-stage: ${{ steps.plan-stage.outputs.exitcode }}
+      plan-prod: ${{ steps.plan-prod.outputs.exitcode }}
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-${{ matrix.environment }}")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Format Check'
+      run: terraform fmt -check -recursive
+      working-directory: ./
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Terraform Validate'
+      run: terraform validate
+
+    - name: 'Terraform Plan'
+      id: plan-${{ matrix.environment }}
+      run: |
+        terraform plan -detailed-exitcode -no-color -out=tfplan
+        echo "exitcode=$?" >> $GITHUB_OUTPUT
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+      continue-on-error: true
+
+    - name: 'Upload Plan'
+      uses: actions/upload-artifact@v4
+      with:
+        name: tfplan-${{ matrix.environment }}
+        path: ./environments/${{ matrix.environment }}/tfplan
+        retention-days: 5
+
+    - name: 'Comment PR'
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      env:
+        PLAN: "terraform\n${{ steps[format('plan-{0}', matrix.environment)].outputs.stdout }}"
+      with:
+        script: |
+          const output = `#### Terraform Plan for ${{ matrix.environment }} 📖\`${{ steps[format('plan-{0}', matrix.environment)].outcome }}\`
+
+          <details><summary>Show Plan</summary>
+
+          \`\`\`\n
+          ${process.env.PLAN}
+          \`\`\`
+
+          </details>
+
+          *Pushed by: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: output
+          })
+
+  # Sandbox Environment Jobs
+  deploy-sandbox:
+    name: 'Deploy to Sandbox'
+    runs-on: ubuntu-latest
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[sandbox]')
+    environment: sandbox
+    
+    defaults:
+      run:
+        working-directory: ./environments/sandbox
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-dev")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Terraform Plan'
+      run: terraform plan -out=tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+    - name: 'Terraform Apply'
+      run: terraform apply -auto-approve tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+    - name: 'Save Sandbox Info'
+      id: sandbox_info
+      run: |
+        terraform output -json sandbox_info > sandbox_info.json
+        echo "sandbox_created=true" >> $GITHUB_OUTPUT
+
+    - name: 'Upload Sandbox Info'
+      uses: actions/upload-artifact@v4
+      with:
+        name: sandbox-info
+        path: ./environments/sandbox/sandbox_info.json
+        retention-days: 7
+
+    - name: 'Comment with Sandbox Info'
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const sandboxInfo = JSON.parse(fs.readFileSync('./environments/sandbox/sandbox_info.json', 'utf8'));
+          
+          const output = `#### 🧪 Sandbox Environment Created! 
+          
+          **Environment Details:**
+          - **Subdomain:** \`${sandboxInfo.subdomain}\`
+          - **Load Balancer IP:** \`${sandboxInfo.load_balancer_ip}\`
+          - **Created:** \`${sandboxInfo.created_at}\`
+          
+          **Test URLs:**
+          ${Object.entries(sandboxInfo.test_urls || {}).map(([key, url]) => `- **${key}:** ${url}`).join('\n')}
+          
+          **Services:**
+          ${Object.entries(sandboxInfo.cloud_run_urls || {}).map(([key, url]) => `- **${key}:** ${url}`).join('\n')}
+          
+          **Cleanup:** This environment will be automatically destroyed, or run:
+          \`\`\`bash
+          cd environments/sandbox && terraform destroy -auto-approve
+          \`\`\`
+          
+          *This sandbox environment uses minimal resources and is safe for testing.*`;
+
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: output
+          });
+
+  cleanup-sandbox:
+    name: 'Cleanup Sandbox'
+    runs-on: ubuntu-latest
+    needs: deploy-sandbox
+    if: always() && needs.deploy-sandbox.result == 'success'
+    environment: sandbox
+    
+    defaults:
+      run:
+        working-directory: ./environments/sandbox
+
+    steps:
+    - name: 'Wait for testing'
+      run: sleep 300  # Wait 5 minutes for manual testing
+
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-dev")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Terraform Destroy'
+      run: terraform destroy -auto-approve
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+      continue-on-error: true
+
+  deploy-dev:
+    name: 'Deploy to Dev'
+    runs-on: ubuntu-latest
+    needs: plan
+    if: github.ref == 'refs/heads/develop' && needs.plan.outputs.plan-dev == '2'
+    environment: dev
+    
+    defaults:
+      run:
+        working-directory: ./environments/dev
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-dev")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Download Plan'
+      uses: actions/download-artifact@v4
+      with:
+        name: tfplan-dev
+        path: ./environments/dev/
+
+    - name: 'Terraform Apply'
+      run: terraform apply -auto-approve tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+  deploy-stage:
+    name: 'Deploy to Staging'
+    runs-on: ubuntu-latest
+    needs: [plan, deploy-dev]
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.plan-stage == '2'
+    environment: stage
+    
+    defaults:
+      run:
+        working-directory: ./environments/stage
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-stage")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Download Plan'
+      uses: actions/download-artifact@v4
+      with:
+        name: tfplan-stage
+        path: ./environments/stage/
+
+    - name: 'Terraform Apply'
+      run: terraform apply -auto-approve tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+  deploy-prod:
+    name: 'Deploy to Production'
+    runs-on: ubuntu-latest
+    needs: [deploy-stage]
+    if: github.ref == 'refs/heads/main'
+    environment: prod
+    
+    defaults:
+      run:
+        working-directory: ./environments/prod
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Get Secrets from Secret Manager'
+      id: secrets
+      run: |
+        PROJECT_ID=$(gcloud secrets versions access latest --secret="project-id-prod")
+        NOTIFICATION_EMAIL=$(gcloud secrets versions access latest --secret="notification-email")
+        DOMAIN_NAME=$(gcloud secrets versions access latest --secret="domain-name")
+        echo "project_id=$PROJECT_ID" >> $GITHUB_OUTPUT
+        echo "notification_email=$NOTIFICATION_EMAIL" >> $GITHUB_OUTPUT
+        echo "domain_name=$DOMAIN_NAME" >> $GITHUB_OUTPUT
+
+    - name: 'Setup Terraform'
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+
+    - name: 'Terraform Init'
+      run: terraform init
+
+    - name: 'Terraform Plan'
+      run: terraform plan -out=tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+    - name: 'Terraform Apply'
+      run: terraform apply -auto-approve tfplan
+      env:
+        TF_VAR_project_id: ${{ steps.secrets.outputs.project_id }}
+        TF_VAR_notification_email: ${{ steps.secrets.outputs.notification_email }}
+        TF_VAR_domain_name: ${{ steps.secrets.outputs.domain_name }}
+
+  security-scan:
+    name: 'Security Scan'
+    runs-on: ubuntu-latest
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Run Checkov'
+      uses: bridgecrewio/checkov-action@master
+      with:
+        directory: .
+        framework: terraform
+        soft_fail: true
+        output_format: sarif
+        output_file_path: checkov.sarif
+
+    - name: 'Upload SARIF file'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: checkov.sarif
+
+    - name: 'Run TFSec'
+      uses: aquasecurity/tfsec-action@v1.0.3
+      with:
+        working_directory: .
+        soft_fail: true

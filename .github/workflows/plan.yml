@@ -1,0 +1,153 @@
+name: 'Terraform Plan'
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '**.tf'
+      - '**.tfvars'
+      - '.github/workflows/plan.yml'
+
+permissions:
+  contents: 'read'
+  id-token: 'write'
+  pull-requests: 'write'
+
+env:
+  TF_VERSION: '1.6.0'
+
+jobs:
+  plan:
+    name: 'Terraform Plan'
+    runs-on: ubuntu-latest
+    environment: plan # Use environment protection
+    
+    defaults:
+      run:
+        shell: bash
+        working-directory: ./environments/dev # Default to dev for plan
+
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1 # Limit history for security
+
+      - name: 'Setup Terraform'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false # Disable wrapper for better output handling
+
+      - name: 'Authenticate to Google Cloud'
+        uses: 'google-github-actions/auth@v2'
+        with:
+          workload_identity_provider: 'projects/${{ secrets.GCP_PROJECT_ID }}/locations/global/workloadIdentityPools/${{ secrets.WIF_POOL_ID }}/providers/${{ secrets.WIF_PROVIDER_ID }}'
+          service_account: '${{ secrets.GCP_SERVICE_ACCOUNT }}'
+          create_credentials_file: true
+          export_environment_variables: true
+          cleanup_credentials: true
+
+      - name: 'Validate Terraform configuration'
+        run: |
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: 'Terraform Init'
+        id: init
+        run: terraform init -upgrade
+        env:
+          TF_INPUT: false
+
+      - name: 'Terraform Plan'
+        id: plan
+        run: |
+          terraform plan -no-color -input=false -detailed-exitcode -out=tfplan.binary
+          terraform show -no-color tfplan.binary > tfplan.txt
+        continue-on-error: true
+        env:
+          TF_INPUT: false
+
+      - name: 'Check for sensitive data in plan'
+        run: |
+          # Remove potential sensitive data from plan output
+          sed -i 's/password = "[^"]*"/password = "[REDACTED]"/g' tfplan.txt
+          sed -i 's/secret = "[^"]*"/secret = "[REDACTED]"/g' tfplan.txt
+          sed -i 's/token = "[^"]*"/token = "[REDACTED]"/g' tfplan.txt
+          sed -i 's/key = "[^"]*"/key = "[REDACTED]"/g' tfplan.txt
+
+      - name: 'Format Plan for PR Comment'
+        id: format
+        if: github.event_name == 'pull_request'
+        run: |
+          # Limit plan output size to prevent large comments
+          head -c 32768 tfplan.txt > plan_truncated.txt
+          if [ $(wc -c < tfplan.txt) -gt 32768 ]; then
+            echo "... (output truncated)" >> plan_truncated.txt
+          fi
+          
+          {
+            echo "### Terraform Plan (Dev Environment)"
+            echo ""
+            echo "<details><summary>Show Plan</summary>"
+            echo ""
+            echo '```terraform'
+            cat plan_truncated.txt
+            echo '```'
+            echo ""
+            echo "</details>"
+          } > plan_comment.txt
+
+      - name: 'Post Plan to PR'
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            
+            // Check if plan comment file exists
+            if (!fs.existsSync('plan_comment.txt')) {
+              console.log('No plan comment file found');
+              return;
+            }
+            
+            const plan = fs.readFileSync('plan_comment.txt', 'utf8');
+            const issue_number = context.issue.number;
+            
+            // Find existing plan comment to update instead of creating new ones
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue_number,
+            });
+            
+            const existingComment = comments.data.find(comment => 
+              comment.body.includes('### Terraform Plan (Dev Environment)')
+            );
+            
+            if (existingComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existingComment.id,
+                body: plan
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue_number,
+                body: plan
+              });
+            }
+
+      - name: 'Clean up temporary files'
+        if: always()
+        run: |
+          rm -f tfplan.binary tfplan.txt plan_truncated.txt plan_comment.txt
+
+      - name: 'Terraform Plan Status'
+        if: steps.plan.outcome == 'failure'
+        run: exit 1

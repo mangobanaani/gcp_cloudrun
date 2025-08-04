@@ -1,0 +1,311 @@
+name: 'Build and Deploy Applications'
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'apps/**'
+      - 'functions/**'
+      - '.github/workflows/deploy-apps.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'apps/**'
+      - 'functions/**'
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  REGISTRY: us-central1-docker.pkg.dev
+  IMAGE_NAME: cloudrun-containers
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      web-service: ${{ steps.changes.outputs.web-service }}
+      api-service: ${{ steps.changes.outputs.api-service }}
+      data-processing-job: ${{ steps.changes.outputs.data-processing-job }}
+      event-processor: ${{ steps.changes.outputs.event-processor }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dorny/paths-filter@v3
+      id: changes
+      with:
+        filters: |
+          web-service:
+            - 'apps/web-service/**'
+          api-service:
+            - 'apps/api-service/**'
+          data-processing-job:
+            - 'apps/data-processing-job/**'
+          event-processor:
+            - 'functions/event-processor/**'
+
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: changes
+    strategy:
+      matrix:
+        app: [web-service, api-service, data-processing-job]
+        include:
+          - app: web-service
+            dockerfile: apps/web-service/Dockerfile
+            context: apps/web-service
+          - app: api-service
+            dockerfile: apps/api-service/Dockerfile
+            context: apps/api-service
+          - app: data-processing-job
+            dockerfile: apps/data-processing-job/Dockerfile
+            context: apps/data-processing-job
+    if: needs.changes.outputs[matrix.app] == 'true'
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Configure Docker to use gcloud as a credential helper'
+      run: gcloud auth configure-docker ${{ env.REGISTRY }}
+
+    - name: 'Build Docker image'
+      run: |
+        docker build \
+          --tag ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/${{ matrix.app }}:${{ github.sha }} \
+          --tag ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/${{ matrix.app }}:latest \
+          --file ${{ matrix.dockerfile }} \
+          ${{ matrix.context }}
+
+    - name: 'Push Docker image'
+      run: |
+        docker push ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/${{ matrix.app }}:${{ github.sha }}
+        docker push ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/${{ matrix.app }}:latest
+
+    - name: 'Run vulnerability scan'
+      run: |
+        gcloud container images scan \
+          ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/${{ matrix.app }}:${{ github.sha }} \
+          --quiet
+
+  build-function:
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.event-processor == 'true'
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Archive function source'
+      run: |
+        cd functions/event-processor
+        zip -r ../../event-processor-${{ github.sha }}.zip .
+
+    - name: 'Upload function source'
+      run: |
+        gsutil cp event-processor-${{ github.sha }}.zip \
+          gs://${{ secrets.PROJECT_ID_DEV }}-functions/event-processor-${{ github.sha }}.zip
+
+  deploy-dev:
+    runs-on: ubuntu-latest
+    needs: [build-and-push, build-function]
+    if: github.ref == 'refs/heads/develop' && (always() && !failure())
+    environment: dev
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Deploy to Cloud Run - Web Service'
+      if: needs.changes.outputs.web-service == 'true'
+      run: |
+        gcloud run deploy dev-cloudrun-web-service \
+          --image ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/web-service:${{ github.sha }} \
+          --region us-central1 \
+          --platform managed \
+          --allow-unauthenticated
+
+    - name: 'Deploy to Cloud Run - API Service'
+      if: needs.changes.outputs.api-service == 'true'
+      run: |
+        gcloud run deploy dev-cloudrun-api-service \
+          --image ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/api-service:${{ github.sha }} \
+          --region us-central1 \
+          --platform managed \
+          --allow-unauthenticated
+
+    - name: 'Update Cloud Function'
+      if: needs.changes.outputs.event-processor == 'true'
+      run: |
+        gcloud functions deploy dev-event-processor \
+          --gen2 \
+          --region us-central1 \
+          --runtime python39 \
+          --source gs://${{ secrets.PROJECT_ID_DEV }}-functions/event-processor-${{ github.sha }}.zip \
+          --entry-point processEvent \
+          --trigger-topic dev-cloudrun-events
+
+  promote-to-stage:
+    runs-on: ubuntu-latest
+    needs: [deploy-dev]
+    if: github.ref == 'refs/heads/main'
+    environment: stage
+
+    steps:
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Copy images to stage registry'
+      run: |
+        for app in web-service api-service data-processing-job; do
+          gcloud container images add-tag \
+            ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_DEV }}/${{ env.IMAGE_NAME }}/$app:${{ github.sha }} \
+            ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_STAGE }}/${{ env.IMAGE_NAME }}/$app:${{ github.sha }} \
+            --quiet
+        done
+
+    - name: 'Deploy to Stage Cloud Run'
+      run: |
+        gcloud run deploy stage-cloudrun-web-service \
+          --image ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_STAGE }}/${{ env.IMAGE_NAME }}/web-service:${{ github.sha }} \
+          --region us-central1 \
+          --platform managed \
+          --project ${{ secrets.PROJECT_ID_STAGE }}
+
+        gcloud run deploy stage-cloudrun-api-service \
+          --image ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_STAGE }}/${{ env.IMAGE_NAME }}/api-service:${{ github.sha }} \
+          --region us-central1 \
+          --platform managed \
+          --project ${{ secrets.PROJECT_ID_STAGE }}
+
+  integration-tests:
+    runs-on: ubuntu-latest
+    needs: [promote-to-stage]
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+    - name: 'Checkout'
+      uses: actions/checkout@v4
+
+    - name: 'Setup Node.js'
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+
+    - name: 'Install dependencies'
+      run: |
+        cd tests
+        npm install
+
+    - name: 'Run integration tests'
+      run: |
+        cd tests
+        npm run test:integration
+      env:
+        STAGE_API_URL: ${{ secrets.STAGE_API_URL }}
+        TEST_API_KEY: ${{ secrets.TEST_API_KEY }}
+
+  promote-to-prod:
+    runs-on: ubuntu-latest
+    needs: [integration-tests]
+    if: github.ref == 'refs/heads/main'
+    environment: prod
+
+    steps:
+    - name: 'Authenticate to Google Cloud'
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+        service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+    - name: 'Set up Cloud SDK'
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: 'Copy images to prod registry'
+      run: |
+        for app in web-service api-service data-processing-job; do
+          gcloud container images add-tag \
+            ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_STAGE }}/${{ env.IMAGE_NAME }}/$app:${{ github.sha }} \
+            ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_PROD }}/${{ env.IMAGE_NAME }}/$app:${{ github.sha }} \
+            --quiet
+        done
+
+    - name: 'Deploy to Production with traffic split'
+      run: |
+        # Deploy new revision with 0% traffic
+        gcloud run deploy prod-cloudrun-web-service \
+          --image ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_PROD }}/${{ env.IMAGE_NAME }}/web-service:${{ github.sha }} \
+          --region us-central1 \
+          --platform managed \
+          --project ${{ secrets.PROJECT_ID_PROD }} \
+          --no-traffic \
+          --tag canary
+
+        gcloud run deploy prod-cloudrun-api-service \
+          --image ${{ env.REGISTRY }}/${{ secrets.PROJECT_ID_PROD }}/${{ env.IMAGE_NAME }}/api-service:${{ github.sha }} \
+          --region us-central1 \
+          --platform managed \
+          --project ${{ secrets.PROJECT_ID_PROD }} \
+          --no-traffic \
+          --tag canary
+
+    - name: 'Gradual rollout - 10% traffic'
+      run: |
+        gcloud run services update-traffic prod-cloudrun-web-service \
+          --to-tags canary=10 \
+          --region us-central1 \
+          --project ${{ secrets.PROJECT_ID_PROD }}
+
+        gcloud run services update-traffic prod-cloudrun-api-service \
+          --to-tags canary=10 \
+          --region us-central1 \
+          --project ${{ secrets.PROJECT_ID_PROD }}
+
+    - name: 'Wait and monitor'
+      run: sleep 300  # Wait 5 minutes
+
+    - name: 'Complete rollout - 100% traffic'
+      run: |
+        gcloud run services update-traffic prod-cloudrun-web-service \
+          --to-tags canary=100 \
+          --region us-central1 \
+          --project ${{ secrets.PROJECT_ID_PROD }}
+
+        gcloud run services update-traffic prod-cloudrun-api-service \
+          --to-tags canary=100 \
+          --region us-central1 \
+          --project ${{ secrets.PROJECT_ID_PROD }}

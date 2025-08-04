@@ -1,0 +1,55 @@
+name: 'Terraform Lint and Validate'
+
+on:
+  pull_request:
+    paths:
+      - '**.tf'
+      - '**.tfvars'
+      - '.github/workflows/lint.yml'
+
+jobs:
+  lint:
+    name: 'Terraform Lint and Validate'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v4
+
+      - name: 'Setup Terraform'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.5.0'
+
+      - name: 'Terraform Format Check'
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: true
+
+      - name: 'Setup TFLint'
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: v0.50.3
+
+      - name: 'TFLint Init'
+        run: tflint --init
+        working-directory: ./environments/dev # Assumes providers are similar
+
+      - name: 'Run TFLint'
+        id: tflint
+        run: tflint --recursive --format compact
+
+      - name: 'Terraform Init (all environments)'
+        run: |
+          for dir in environments/*/; do
+            echo "Running terraform init in ${dir}"
+            terraform -chdir="${dir}" init -backend=false
+          done
+
+      - name: 'Terraform Validate (all environments)'
+        id: validate
+        run: |
+          for dir in environments/*/; do
+            echo "Running terraform validate in ${dir}"
+            terraform -chdir="${dir}" validate -no-color
+          done

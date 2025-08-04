@@ -1,0 +1,7 @@
+# Production Environment Configuration
+# High-availability, secure production deployment
+
+project_id         = "your-project-id"
+region            = "us-central1"
+domain_name       = "example.com"
+notification_email = "admin@example.com"
